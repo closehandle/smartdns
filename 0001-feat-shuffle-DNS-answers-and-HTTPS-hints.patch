@@ -1,0 +1,757 @@
+From 00026e03fb4cf4c18b6b2fbbe443ae3eb4353ad0 Mon Sep 17 00:00:00 2001
+From: CloseHandle <88403145+closehandle@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:09:25 +0800
+Subject: [PATCH] feat: shuffle DNS answers and HTTPS hints
+
+Randomize A/AAAA answer record order and HTTPS/SVCB ipv4hint/ipv6hint address order in client replies. Enabled by default via rr-shuffle. DNSSEC validation data (RRSIG/NSEC/NSEC3/NSEC3PARAM) and the AD bit are removed when shuffling.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ etc/smartdns/smartdns.conf      |   6 +
+ src/dns.c                       | 472 +++++++++++++++++++++++++++++++-
+ src/dns_conf/dns_conf.c         |   1 +
+ src/dns_conf/dns_conf_group.c   |   1 +
+ src/dns_server/dns_server.c     |  55 +++-
+ src/include/smartdns/dns.h      |  20 ++
+ src/include/smartdns/dns_conf.h |   1 +
+ 7 files changed, 541 insertions(+), 15 deletions(-)
+
+diff --git a/etc/smartdns/smartdns.conf b/etc/smartdns/smartdns.conf
+index f5f825f..75aec3e 100644
+--- a/etc/smartdns/smartdns.conf
++++ b/etc/smartdns/smartdns.conf
+@@ -167,6 +167,12 @@ bind [::]:53
+ # example:
+ # max-reply-ip-num 1
+ 
++# Shuffle the order of A/AAAA records and HTTPS/SVCB ipv4hint/ipv6hint in the reply
++# default: yes
++# example:
++# rr-shuffle yes
++# rr-shuffle no
++
+ # Maximum number of queries per second|0|number of queries, 0 means no limit.
+ # example:
+ # max-query-limit 65535
+diff --git a/src/dns.c b/src/dns.c
+index 50066da..da71482 100644
+--- a/src/dns.c
++++ b/src/dns.c
+@@ -24,6 +24,7 @@
+ #include <netinet/in.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
+ 
+@@ -38,6 +39,7 @@
+ #define CD_MASK 0x0010
+ #define RCODE_MASK 0x000F
+ #define DNS_RR_END (0XFFFF)
++#define DNS_T_PRIVATE_DNSSEC_SCRUB 65280
+ 
+ #define UNUSED(expr)                                                                                                   \
+ 	do {                                                                                                               \
+@@ -2851,14 +2853,29 @@ static int _dns_decode_body(struct dns_context *context)
+ 	return 0;
+ }
+ 
+-static int _dns_encode_body(struct dns_context *context)
++static int _dns_rr_type_is_dnssec(int type)
++{
++	switch (type) {
++	case DNS_T_RRSIG:
++	case DNS_T_NSEC:
++	case DNS_T_NSEC3:
++	case DNS_T_NSEC3PARAM:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static int _dns_encode_body(struct dns_context *context, unsigned int flags)
+ {
+ 	struct dns_packet *packet = context->packet;
+ 	struct dns_head *head = &packet->head;
+ 	int i = 0;
+ 	int len = 0;
++	int written = 0;
+ 	struct dns_rrs *rrs = NULL;
+ 	int count = 0;
++	int skip_dnssec = (flags & DNS_ENCODE_FLAG_SKIP_DNSSEC) != 0;
+ 
+ 	rrs = dns_get_rrs_start(packet, DNS_RRS_QD, &count);
+ 	head->qdcount = count;
+@@ -2870,31 +2887,46 @@ static int _dns_encode_body(struct dns_context *context)
+ 	}
+ 
+ 	rrs = dns_get_rrs_start(packet, DNS_RRS_AN, &count);
+-	head->ancount = count;
+-	for (i = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++	for (i = 0, written = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++		if (skip_dnssec && _dns_rr_type_is_dnssec(rrs->type)) {
++			continue;
++		}
++
+ 		len = _dns_encode_an(context, rrs);
+ 		if (len < 0) {
+ 			return -1;
+ 		}
++		written++;
+ 	}
++	head->ancount = written;
+ 
+ 	rrs = dns_get_rrs_start(packet, DNS_RRS_NS, &count);
+-	head->nscount = count;
+-	for (i = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++	for (i = 0, written = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++		if (skip_dnssec && _dns_rr_type_is_dnssec(rrs->type)) {
++			continue;
++		}
++
+ 		len = _dns_encode_an(context, rrs);
+ 		if (len < 0) {
+ 			return -1;
+ 		}
++		written++;
+ 	}
++	head->nscount = written;
+ 
+ 	rrs = dns_get_rrs_start(packet, DNS_RRS_NR, &count);
+-	head->nrcount = count;
+-	for (i = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++	for (i = 0, written = 0; i < count && rrs; i++, rrs = dns_get_rrs_next(packet, rrs)) {
++		if (skip_dnssec && _dns_rr_type_is_dnssec(rrs->type)) {
++			continue;
++		}
++
+ 		len = _dns_encode_an(context, rrs);
+ 		if (len < 0) {
+ 			return -1;
+ 		}
++		written++;
+ 	}
++	head->nrcount = written;
+ 
+ 	rrs = dns_get_rrs_start(packet, DNS_RRS_OPT, &count);
+ 	if (count > 0 || packet->payloadsize > 0) {
+@@ -3005,7 +3037,7 @@ int dns_decode(struct dns_packet *packet, int maxsize, unsigned char *data, int
+ 	return 0;
+ }
+ 
+-int dns_encode(unsigned char *data, int size, struct dns_packet *packet)
++int dns_encode_ex(unsigned char *data, int size, struct dns_packet *packet, unsigned int flags)
+ {
+ 	int ret = 0;
+ 	struct dns_context context;
+@@ -3024,7 +3056,7 @@ int dns_encode(unsigned char *data, int size, struct dns_packet *packet)
+ 		return -1;
+ 	}
+ 
+-	ret = _dns_encode_body(&context);
++	ret = _dns_encode_body(&context, flags);
+ 	if (ret < 0) {
+ 		return -1;
+ 	}
+@@ -3037,6 +3069,11 @@ int dns_encode(unsigned char *data, int size, struct dns_packet *packet)
+ 	return context.ptr - context.data;
+ }
+ 
++int dns_encode(unsigned char *data, int size, struct dns_packet *packet)
++{
++	return dns_encode_ex(data, size, packet, 0);
++}
++
+ static int _dns_update_domain(struct dns_context *context, const char *domain)
+ {
+ 	int len = 0;
+@@ -3295,3 +3332,420 @@ int dns_packet_update(unsigned char *data, int size, struct dns_update_param *pa
+ 
+ 	return 0;
+ }
++
++struct dns_answer_rr {
++	unsigned char *start;
++	int len;
++	int name_len;
++	int rdlen;
++	int type;
++	int rr_class;
++	int group;
++};
++
++static int _dns_answer_rr_is_address(const struct dns_answer_rr *rr)
++{
++	return (rr->type == DNS_T_A && rr->rdlen == DNS_RR_A_LEN) ||
++		   (rr->type == DNS_T_AAAA && rr->rdlen == DNS_RR_AAAA_LEN);
++}
++
++static void _dns_shuffle_array(unsigned char *data, int count, int item_len)
++{
++	unsigned char tmp[16];
++	int i = 0;
++
++	if (count < 2) {
++		return;
++	}
++
++	for (i = count - 1; i > 0; i--) {
++		int k = (int)(random() % (i + 1));
++
++		if (k == i) {
++			continue;
++		}
++
++		memcpy(tmp, data + i * item_len, item_len);
++		memcpy(data + i * item_len, data + k * item_len, item_len);
++		memcpy(data + k * item_len, tmp, item_len);
++	}
++}
++
++static int _dns_shuffle_https_hint(unsigned char *packet, int packet_size, struct dns_answer_rr *rr)
++{
++	unsigned char *ptr = NULL;
++	unsigned char *end = NULL;
++	char target[DNS_MAX_CNAME_LEN];
++
++	if (rr->rdlen < 3) {
++		return -1;
++	}
++
++	ptr = rr->start + rr->name_len + 10;
++	if (ptr + rr->rdlen > packet + packet_size) {
++		return -1;
++	}
++	end = ptr + rr->rdlen;
++
++	/* priority */
++	ptr += 2;
++
++	/* SVCB TargetName */
++	if (_dns_get_domain_from_packet(packet, packet_size, &ptr, target, sizeof(target)) != 0) {
++		return -1;
++	}
++	if (ptr > end) {
++		return -1;
++	}
++
++	/* SvcParams */
++	while (ptr + 4 <= end) {
++		unsigned short key = (ptr[0] << 8) | ptr[1];
++		unsigned short len = (ptr[2] << 8) | ptr[3];
++		ptr += 4;
++		if (ptr + len > end) {
++			return -1;
++		}
++
++		if (key == DNS_HTTPS_T_IPV4HINT) {
++			_dns_shuffle_array(ptr, len / DNS_RR_A_LEN, DNS_RR_A_LEN);
++		} else if (key == DNS_HTTPS_T_IPV6HINT) {
++			_dns_shuffle_array(ptr, len / DNS_RR_AAAA_LEN, DNS_RR_AAAA_LEN);
++		}
++
++		ptr += len;
++	}
++
++	return 0;
++}
++
++static int _dns_rr_type_can_reencode(int type)
++{
++	switch (type) {
++	case DNS_T_A:
++	case DNS_T_NS:
++	case DNS_T_CNAME:
++	case DNS_T_SOA:
++	case DNS_T_PTR:
++	case DNS_T_TXT:
++	case DNS_T_AAAA:
++	case DNS_T_SRV:
++	case DNS_T_OPT:
++	case DNS_T_HTTPS:
++	case DNS_T_SVCB:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++struct dns_packet_scan {
++	int has_dnssec;
++	int has_unsupported;
++};
++
++static int _dns_packet_scan(unsigned char *data, int size, int scrub_dnssec, struct dns_packet_scan *scan)
++{
++	unsigned char *ptr = NULL;
++	unsigned char *end = NULL;
++	int qdcount = 0;
++	int counts[3];
++	int i = 0;
++	int s = 0;
++
++	memset(scan, 0, sizeof(*scan));
++	if (data == NULL || size < 12) {
++		return -1;
++	}
++
++	end = data + size;
++	qdcount = (data[4] << 8) | data[5];
++	counts[0] = (data[6] << 8) | data[7];
++	counts[1] = (data[8] << 8) | data[9];
++	counts[2] = (data[10] << 8) | data[11];
++
++	ptr = data + 12;
++	for (i = 0; i < qdcount; i++) {
++		char domain[DNS_MAX_CNAME_LEN];
++
++		if (_dns_get_domain_from_packet(data, size, &ptr, domain, sizeof(domain)) != 0) {
++			return -1;
++		}
++		if (ptr + 4 > end) {
++			return -1;
++		}
++		ptr += 4;
++	}
++
++	for (s = 0; s < 3; s++) {
++		for (i = 0; i < counts[s]; i++) {
++			char domain[DNS_MAX_CNAME_LEN];
++			unsigned char *type_ptr = NULL;
++			int type = 0;
++			int rdlen = 0;
++
++			if (_dns_get_domain_from_packet(data, size, &ptr, domain, sizeof(domain)) != 0) {
++				return -1;
++			}
++			if (ptr + 10 > end) {
++				return -1;
++			}
++
++			type_ptr = ptr;
++			type = (ptr[0] << 8) | ptr[1];
++			rdlen = (ptr[8] << 8) | ptr[9];
++			if (ptr + 10 + rdlen > end) {
++				return -1;
++			}
++
++			if (_dns_rr_type_is_dnssec(type)) {
++				scan->has_dnssec = 1;
++				if (scrub_dnssec) {
++					type_ptr[0] = (DNS_T_PRIVATE_DNSSEC_SCRUB >> 8) & 0xff;
++					type_ptr[1] = DNS_T_PRIVATE_DNSSEC_SCRUB & 0xff;
++				}
++			} else if (_dns_rr_type_can_reencode(type) == 0) {
++				scan->has_unsupported = 1;
++			}
++
++			ptr += 10 + rdlen;
++		}
++	}
++
++	return 0;
++}
++
++static int _dns_packet_strip_dnssec(unsigned char *data, int size, int *packet_len)
++{
++	struct dns_packet *packet = NULL;
++	unsigned char *encoded = NULL;
++	int encode_len = 0;
++	int ret = -1;
++
++	packet = malloc(DNS_PACKSIZE);
++	if (packet == NULL) {
++		return -1;
++	}
++
++	encoded = malloc(DNS_PACKSIZE);
++	if (encoded == NULL) {
++		goto out;
++	}
++
++	if (dns_decode(packet, DNS_PACKSIZE, data, *packet_len) != 0) {
++		goto out;
++	}
++
++	packet->head.ad = 0;
++	encode_len = dns_encode_ex(encoded, DNS_PACKSIZE, packet, DNS_ENCODE_FLAG_SKIP_DNSSEC);
++	if (encode_len <= 0 || encode_len > size) {
++		goto out;
++	}
++
++	memcpy(data, encoded, encode_len);
++	*packet_len = encode_len;
++	ret = 0;
++out:
++	free(encoded);
++	free(packet);
++	return ret;
++}
++
++int dns_packet_shuffle_answers(unsigned char *data, int size, int *packet_len)
++{
++	struct dns_answer_rr *rrs = NULL;
++	int *members = NULL;
++	unsigned char tmp[DNS_MAX_CNAME_LEN + 2 + 10 + DNS_RR_AAAA_LEN];
++	int qdcount = 0;
++	int ancount = 0;
++	int rr_count = 0;
++	int group_count = 0;
++	int shuffle_group_count = 0;
++	int data_len = 0;
++	int ret = -1;
++	int i = 0;
++	int j = 0;
++	int g = 0;
++	unsigned char *ptr = NULL;
++	unsigned char *end = NULL;
++	struct dns_packet_scan scan;
++
++	if (data == NULL || packet_len == NULL || size < 12 || *packet_len < 12 || *packet_len > size) {
++		return -1;
++	}
++
++	data_len = *packet_len;
++	if (_dns_packet_scan(data, data_len, 0, &scan) != 0) {
++		return -1;
++	}
++
++	if (scan.has_dnssec) {
++		if (scan.has_unsupported == 0 && _dns_packet_strip_dnssec(data, size, &data_len) == 0) {
++			/* DNSSEC records removed and packet re-encoded. */
++		} else {
++			/* Fallback: turn DNSSEC RRs into private-use records ignored by clients. */
++			if (_dns_packet_scan(data, data_len, 1, &scan) != 0) {
++				return -1;
++			}
++			data[3] &= ~0x20;
++		}
++	} else if ((data[3] & 0x20) != 0) {
++		/* Clear the authenticated-data bit, the reply content is modified. */
++		data[3] &= ~0x20;
++	}
++	*packet_len = data_len;
++
++	end = data + data_len;
++	qdcount = (data[4] << 8) | data[5];
++	ancount = (data[6] << 8) | data[7];
++	if (ancount <= 0) {
++		return 0;
++	}
++
++	ptr = data + 12;
++	for (i = 0; i < qdcount; i++) {
++		char domain[DNS_MAX_CNAME_LEN];
++
++		if (_dns_get_domain_from_packet(data, data_len, &ptr, domain, sizeof(domain)) != 0) {
++			return -1;
++		}
++
++		if (ptr + 4 > end) {
++			return -1;
++		}
++		ptr += 4;
++	}
++
++	/* Each resource record needs at least 11 bytes: 1-byte root name + fixed header. */
++	if (ancount > (int)((end - ptr) / 11)) {
++		return -1;
++	}
++
++	rrs = malloc(sizeof(*rrs) * ancount);
++	if (rrs == NULL) {
++		return -1;
++	}
++	memset(rrs, 0, sizeof(*rrs) * ancount);
++
++	for (i = 0; i < ancount; i++) {
++		struct dns_answer_rr *rr = &rrs[rr_count];
++		unsigned char *rr_start = ptr;
++		char domain[DNS_MAX_CNAME_LEN];
++
++		if (_dns_get_domain_from_packet(data, data_len, &ptr, domain, sizeof(domain)) != 0) {
++			goto out;
++		}
++		rr->name_len = ptr - rr_start;
++
++		if (ptr + 10 > end) {
++			goto out;
++		}
++
++		rr->type = (ptr[0] << 8) | ptr[1];
++		rr->rr_class = (ptr[2] << 8) | ptr[3];
++		rr->rdlen = (ptr[8] << 8) | ptr[9];
++		if (ptr + 10 + rr->rdlen > end) {
++			goto out;
++		}
++		ptr += 10 + rr->rdlen;
++
++		rr->start = rr_start;
++		rr->len = ptr - rr_start;
++		rr->group = -1;
++		rr_count++;
++	}
++
++	/* Group address records that are safe to swap with each other. */
++	for (i = 0; i < rr_count; i++) {
++		struct dns_answer_rr *a = &rrs[i];
++
++		if (a->group >= 0 || _dns_answer_rr_is_address(a) == 0) {
++			continue;
++		}
++
++		int member_count = 1;
++
++		a->group = group_count;
++		for (j = i + 1; j < rr_count; j++) {
++			struct dns_answer_rr *b = &rrs[j];
++
++			if (b->group >= 0) {
++				continue;
++			}
++
++			if (b->type != a->type || b->rr_class != a->rr_class || b->rdlen != a->rdlen ||
++				b->name_len != a->name_len) {
++				continue;
++			}
++
++			/* Keep the owner name encoding unchanged so compression pointers stay valid. */
++			if (memcmp(b->start, a->start, a->name_len) != 0) {
++				continue;
++			}
++
++			b->group = a->group;
++			member_count++;
++		}
++		if (member_count > 1) {
++			shuffle_group_count++;
++		}
++		group_count++;
++	}
++
++	if (shuffle_group_count > 0) {
++		members = malloc(sizeof(*members) * rr_count);
++		if (members == NULL) {
++			goto out;
++		}
++
++		for (g = 0; g < group_count; g++) {
++			int count = 0;
++			int chunk_len = 0;
++
++			for (i = 0; i < rr_count; i++) {
++				if (rrs[i].group == g) {
++					members[count++] = i;
++				}
++			}
++
++			if (count < 2) {
++				continue;
++			}
++
++			chunk_len = rrs[members[0]].len;
++			if (chunk_len > (int)sizeof(tmp)) {
++				continue;
++			}
++
++			/* Fisher-Yates shuffle, swapping whole equal-sized RR chunks in place. */
++			for (i = count - 1; i > 0; i--) {
++				struct dns_answer_rr *a = NULL;
++				struct dns_answer_rr *b = NULL;
++				int k = (int)(random() % (i + 1));
++
++				if (k == i) {
++					continue;
++				}
++
++				a = &rrs[members[i]];
++				b = &rrs[members[k]];
++				memcpy(tmp, a->start, chunk_len);
++				memcpy(a->start, b->start, chunk_len);
++				memcpy(b->start, tmp, chunk_len);
++			}
++		}
++	}
++
++	/* DNSSEC data was removed above, so hint addresses can be reordered. */
++	for (i = 0; i < rr_count; i++) {
++		if (rrs[i].type == DNS_T_HTTPS || rrs[i].type == DNS_T_SVCB) {
++			_dns_shuffle_https_hint(data, data_len, &rrs[i]);
++		}
++	}
++
++	ret = 0;
++out:
++	free(members);
++	free(rrs);
++	return ret;
++}
+diff --git a/src/dns_conf/dns_conf.c b/src/dns_conf/dns_conf.c
+index 6f3f875..2b4c6bc 100644
+--- a/src/dns_conf/dns_conf.c
++++ b/src/dns_conf/dns_conf.c
+@@ -252,6 +252,7 @@ static struct config_item _config_item[] = {
+ 	CONF_INT_FUNC("rr-ttl-reply-max", _dns_conf_group_int, group_member(dns_rr_ttl_reply_max), 0, CONF_INT_MAX),
+ 	CONF_INT_FUNC("local-ttl", _dns_conf_group_int, group_member(dns_local_ttl), 0, CONF_INT_MAX),
+ 	CONF_INT_FUNC("max-reply-ip-num", _dns_conf_group_int, group_member(dns_max_reply_ip_num), 1, CONF_INT_MAX),
++	CONF_YESNO_FUNC("rr-shuffle", _dns_conf_group_yesno, group_member(dns_rr_shuffle)),
+ 	CONF_INT("max-query-limit", &dns_conf.max_query_limit, 0, CONF_INT_MAX),
+ 	CONF_ENUM_FUNC("response-mode", _dns_conf_group_enum, group_member(dns_response_mode),
+ 				   &dns_conf_response_mode_enum),
+diff --git a/src/dns_conf/dns_conf_group.c b/src/dns_conf/dns_conf_group.c
+index 51aba02..b40d17c 100644
+--- a/src/dns_conf/dns_conf_group.c
++++ b/src/dns_conf/dns_conf_group.c
+@@ -256,6 +256,7 @@ static int _config_rule_group_setup_value(struct dns_conf_group_info *group_info
+ 
+ 	group_rule->dns_serve_expired_reply_ttl = 3;
+ 	group_rule->dns_max_reply_ip_num = DNS_MAX_REPLY_IP_NUM;
++	group_rule->dns_rr_shuffle = 1;
+ 	group_rule->dns_response_mode = dns_conf.default_response_mode;
+ 
+ 	return 0;
+diff --git a/src/dns_server/dns_server.c b/src/dns_server/dns_server.c
+index 7aeedd7..5f32dfe 100644
+--- a/src/dns_server/dns_server.c
++++ b/src/dns_server/dns_server.c
+@@ -85,6 +85,9 @@ static int _dns_server_forward_request(unsigned char *inpacket, int inpacket_len
+ int _dns_reply_inpacket(struct dns_request *request, unsigned char *inpacket, int inpacket_len)
+ {
+ 	struct dns_server_conn_head *conn = request->conn;
++	unsigned char *reply_packet = inpacket;
++	unsigned char *shuffle_packet = NULL;
++	int reply_len = inpacket_len;
+ 	int ret = 0;
+ 
+ 	if (conn == NULL) {
+@@ -92,22 +95,62 @@ int _dns_reply_inpacket(struct dns_request *request, unsigned char *inpacket, in
+ 		return -1;
+ 	}
+ 
++	/* Shuffle A/AAAA answers and HTTPS/SVCB hints on a private copy, the original packet may still be used. */
++	if (inpacket != NULL && inpacket_len >= 12 && request->conf != NULL && request->conf->dns_rr_shuffle) {
++		int need_shuffle = 0;
++
++		switch (request->qtype) {
++		case DNS_T_A:
++		case DNS_T_AAAA: {
++			/* A single answer record cannot be reordered. */
++			int ancount = (inpacket[6] << 8) | inpacket[7];
++			need_shuffle = ancount >= 2 || (inpacket[3] & 0x20) != 0;
++		} break;
++		case DNS_T_ALL:
++		case DNS_T_HTTPS:
++		case DNS_T_SVCB:
++			need_shuffle = 1;
++			break;
++		default:
++			break;
++		}
++
++		if (need_shuffle) {
++			int alloc_len = inpacket_len > DNS_PACKSIZE ? inpacket_len : DNS_PACKSIZE;
++			int shuffle_len = inpacket_len;
++
++			shuffle_packet = malloc(alloc_len);
++			if (shuffle_packet != NULL) {
++				memcpy(shuffle_packet, inpacket, inpacket_len);
++				if (dns_packet_shuffle_answers(shuffle_packet, alloc_len, &shuffle_len) == 0) {
++					reply_packet = shuffle_packet;
++					reply_len = shuffle_len;
++				} else {
++					free(shuffle_packet);
++					shuffle_packet = NULL;
++				}
++			}
++		}
++	}
++
+ 	if (conn->type == DNS_CONN_TYPE_UDP_SERVER) {
+-		ret = _dns_server_reply_udp(request, (struct dns_server_conn_udp *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_udp(request, (struct dns_server_conn_udp *)conn, reply_packet, reply_len);
+ 	} else if (conn->type == DNS_CONN_TYPE_TCP_CLIENT) {
+-		ret = _dns_server_reply_tcp(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_tcp(request, (struct dns_server_conn_tcp_client *)conn, reply_packet, reply_len);
+ 	} else if (conn->type == DNS_CONN_TYPE_TLS_CLIENT) {
+-		ret = _dns_server_reply_tcp(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_tcp(request, (struct dns_server_conn_tcp_client *)conn, reply_packet, reply_len);
+ 	} else if (conn->type == DNS_CONN_TYPE_HTTPS_CLIENT) {
+-		ret = _dns_server_reply_https(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_https(request, (struct dns_server_conn_tcp_client *)conn, reply_packet, reply_len);
+ 	} else if (conn->type == DNS_CONN_TYPE_HTTP_CLIENT) {
+-		ret = _dns_server_reply_http(request, (struct dns_server_conn_tcp_client *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_http(request, (struct dns_server_conn_tcp_client *)conn, reply_packet, reply_len);
+ 	} else if (conn->type == DNS_CONN_TYPE_HTTP2_STREAM) {
+-		ret = _dns_server_reply_http2(request, (struct dns_server_conn_http2_stream *)conn, inpacket, inpacket_len);
++		ret = _dns_server_reply_http2(request, (struct dns_server_conn_http2_stream *)conn, reply_packet, reply_len);
+ 	} else {
+ 		ret = -1;
+ 	}
+ 
++	free(shuffle_packet);
++
+ 	return ret;
+ }
+ 
+diff --git a/src/include/smartdns/dns.h b/src/include/smartdns/dns.h
+index 04128aa..962b7b3 100644
+--- a/src/include/smartdns/dns.h
++++ b/src/include/smartdns/dns.h
+@@ -74,6 +74,10 @@ typedef enum dns_type {
+ 	DNS_T_SRV = 33,
+ 	DNS_T_OPT = 41,
+ 	DNS_T_SSHFP = 44,
++	DNS_T_RRSIG = 46,
++	DNS_T_NSEC = 47,
++	DNS_T_NSEC3 = 50,
++	DNS_T_NSEC3PARAM = 51,
+ 	DNS_T_SVCB = 64,
+ 	DNS_T_HTTPS = 65,
+ 	DNS_T_SPF = 99,
+@@ -347,6 +351,9 @@ int dns_decode_head_only(struct dns_packet *packet, int maxsize, unsigned char *
+ int dns_decode(struct dns_packet *packet, int maxsize, unsigned char *data, int size);
+ int dns_encode(unsigned char *data, int size, struct dns_packet *packet);
+ 
++#define DNS_ENCODE_FLAG_SKIP_DNSSEC (1 << 0)
++int dns_encode_ex(unsigned char *data, int size, struct dns_packet *packet, unsigned int flags);
++
+ int dns_packet_init(struct dns_packet *packet, int size, struct dns_head *head);
+ 
+ struct dns_update_param {
+@@ -358,6 +365,19 @@ struct dns_update_param {
+ 
+ int dns_packet_update(unsigned char *data, int size, struct dns_update_param *param);
+ 
++/*
++ * Shuffle the order of A/AAAA resource records and HTTPS/SVCB ipv4hint/ipv6hint
++ * addresses in the answer section of a raw DNS packet.
++ * The packet is modified in place. Address records are only shuffled among records
++ * sharing the same owner name, type, class and length, so compression pointers stay
++ * valid. If the response contains DNSSEC validation data (RRSIG/NSEC/NSEC3) or the
++ * AD bit is set, the DNSSEC data is removed and the packet is re-encoded before
++ * shuffling.
++ * `size` is the buffer capacity, `packet_len` is the packet length (updated on success).
++ * Returns 0 on success, -1 on invalid packet.
++ */
++int dns_packet_shuffle_answers(unsigned char *data, int size, int *packet_len);
++
+ #ifdef __cplusplus
+ }
+ #endif /*__cplusplus */
+diff --git a/src/include/smartdns/dns_conf.h b/src/include/smartdns/dns_conf.h
+index 2b89093..c1d5209 100644
+--- a/src/include/smartdns/dns_conf.h
++++ b/src/include/smartdns/dns_conf.h
+@@ -527,6 +527,7 @@ struct dns_conf_group {
+ 	int dns_serve_expired_prefetch_time;
+ 	int dns_serve_expired_reply_ttl;
+ 	int dns_max_reply_ip_num;
++	int dns_rr_shuffle;
+ 	enum response_mode_type dns_response_mode;
+ 	char copy_data_section_end[0];
+ 	/* === AUTO COPY FIELD END === */
+-- 
+2.47.3
+
